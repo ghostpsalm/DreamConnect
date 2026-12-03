@@ -220,6 +220,10 @@ uninstall() {
   done
   rm -f /etc/systemd/system/dreamconnect-sessiond.service \
         /etc/systemd/system/dreamconnect-attach@.service
+  # Disabled as well as removed: a dangling enablement symlink in
+  # graphical.target.wants would make every later daemon-reload complain.
+  systemctl disable --now dreamconnect-foreground.service 2>/dev/null || true
+  rm -f /etc/systemd/system/dreamconnect-foreground.service
   systemctl daemon-reload 2>/dev/null || true
   # Undo the linger install always enables — previously never reverted here,
   # a pre-existing gap (see ROADMAP.md H6).
@@ -519,6 +523,8 @@ install -o root -g root -m 0755 "$HERE/runtime/dreamconnect-session" "$INSTALL_D
 install -o root -g root -m 0644 "$HERE/install-lib.sh" "$INSTALL_DIR/install-lib.sh"
 # Driven by dreamconnect-register@.service; also runnable by hand for a one-off.
 install -o root -g root -m 0755 "$HERE/runtime/dreamconnect-register.sh" "$INSTALL_DIR/runtime/"
+# Driven by dreamconnect-foreground.service, which only a backstage install enables.
+install -o root -g root -m 0755 "$HERE/runtime/dreamconnect_foreground.py" "$INSTALL_DIR/runtime/"
 if [ "$BACKSTAGE" -eq 1 ]; then
   ln -sf "$INSTALL_DIR/runtime/dreamconnect-session" /usr/local/bin/dreamconnect-session
 fi
@@ -596,6 +602,11 @@ sed -e "s#@INSTALL_DIR@#$INSTALL_DIR#g" \
 sed -e "s#@INSTALL_DIR@#$INSTALL_DIR#g" \
     "$HERE/systemd/dreamconnect-sessiond.service" \
     > /etc/systemd/system/dreamconnect-sessiond.service
+# Installed in both modes, enabled only in backstage (below), so that switching a
+# box between modes is an enable or a disable and never a missing file.
+sed -e "s#@INSTALL_DIR@#$INSTALL_DIR#g" \
+    "$HERE/systemd/dreamconnect-foreground.service" \
+    > /etc/systemd/system/dreamconnect-foreground.service
 systemctl daemon-reload
 
 if [ "$BACKSTAGE" -eq 1 ]; then
@@ -652,6 +663,23 @@ if [ "$BACKSTAGE" -eq 1 ]; then
   systemctl enable "dreamconnect-register@$USER_UID.service"
   systemctl restart "dreamconnect-register@$USER_UID.service" \
     || echo "!! registration failed; ScreenConnect will not offer this session yet"
+fi
+
+# --- autologin session to the front (#104) -----------------------------------
+# A backstage box whose GDM is configured for autologin can boot with that
+# session running behind the greeter, where the picker never offers it. The unit
+# brings it to the front at boot, and only when GDM's own config has autologin
+# on; it never edits that config.
+#
+# Enabled, never started: install time is not boot, and activating a session now
+# could switch the console away from the human sitting at it. Not fatal either
+# way: the bridge is fully installed without it. A classic install disables it,
+# so a box moved off backstage stops doing it.
+if [ "$BACKSTAGE" -eq 1 ]; then
+  systemctl enable dreamconnect-foreground.service \
+    || echo "!! could not enable dreamconnect-foreground.service; an autologin session may boot behind the greeter"
+else
+  systemctl disable dreamconnect-foreground.service 2>/dev/null || true
 fi
 
 # --- ScreenConnect drop-in --------------------------------------------------
