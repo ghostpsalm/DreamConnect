@@ -29,6 +29,8 @@
     "Python session-discovery tests",
     "Python supervisor tests",
     "Python greeter tests",
+    "Python start-wait tests",
+    "Python foreground tests",
     "Python test runner tests",
     "Installer shell tests",
     "Agent fixture pin tests",
