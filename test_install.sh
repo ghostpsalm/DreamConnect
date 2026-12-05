@@ -1236,9 +1236,10 @@ test_ensure_host_account_reports_whether_it_created_the_account() {
 #
 #     Then, and only then: `run dconf update`.
 #
-#   remove_no_idle_lock <name> <home>
+#   remove_no_idle_lock <name> <home> [created]
 #     Reverses all four: profile file, db keyfile (and the <name>.d directory
-#     once it is empty — a non-empty dir is left alone, not an error), the
+#     once it is empty — a non-empty dir is left alone, not an error; with
+#     created=1 and no backup the keyfile goes whatever it holds, #107), the
 #     environment.d FILE only (never the environment.d directory, which may hold
 #     other drop-ins), and the initial-setup marker. Then `run dconf update`.
 #     A no-op that exits 0 when nothing was ever configured.
@@ -1347,9 +1348,9 @@ run_configure() {  # dconf_dir name home shim_dir
   return 0
 }
 
-run_remove() {  # dconf_dir name home shim_dir
+run_remove() {  # dconf_dir name home shim_dir [created]
   IDLE_OUT="$(DC_DRY_RUN= DC_DCONF_DIR="$1" PATH="$4:$PATH" \
-              remove_no_idle_lock "$2" "$3" 2>&1)"
+              remove_no_idle_lock "$2" "$3" ${5+"$5"} 2>&1)"
   IDLE_RC=$?
   return 0
 }
@@ -2734,6 +2735,118 @@ test_remove_no_idle_lock_refuses_reserved_names_before_touching_the_compiled_db(
     assert_file_exists "$compiled" \
       "reserved removal '$name': the shared compiled system db db/$name is NOT deleted — the guard fires before the compiled-db removal, not after"
   done
+}
+
+# --- issue #107: an older release's keyfile on a created account ---------------
+#
+# file_holds compares the keyfile against TODAY's no_idle_lock_keyfile_content,
+# and that content has drifted (favorite-apps in 354a960, enable-animations in
+# 86b3afc). A box configured by an older installer and uninstalled from a newer
+# checkout therefore kept the keyfile, which kept <name>.d (the rmdir failed) and
+# the compiled db with it. For an account the installer created, userdel takes
+# the account anyway, so those files were left under /etc/dconf with no owner.
+#
+#   remove_no_idle_lock <name> <home> 1   — created: no backup means delete it
+#   remove_no_idle_lock <name> <home> 0   — adopted: the byte check and the note
+#   remove_no_idle_lock <name> <home>     — the same as 0, the safer default
+#
+# The older content is a literal reconstruction of the pre-354a960 keyfile, not
+# read out of git history, to keep the suite hermetic: all the cases need is a
+# keyfile that this release did not write.
+
+# An idle-lock configuration as an older installer left it: today's profile and
+# home files (unchanged since), the older keyfile, and the compiled db.
+plant_older_release_no_idle_lock() {  # dconf_dir name home shim_dir
+  run_configure "$1" "$2" "$3" "$4"
+  printf '%s\n' \
+    '[org/gnome/desktop/screensaver]' \
+    'lock-enabled=false' \
+    'idle-activation-enabled=false' \
+    'lock-delay=uint32 0' \
+    '' \
+    '[org/gnome/desktop/session]' \
+    'idle-delay=uint32 0' \
+    '' \
+    '[org/gnome/settings-daemon/plugins/power]' \
+    "sleep-inactive-ac-type='nothing'" \
+    "sleep-inactive-battery-type='nothing'" \
+    > "$1/db/$2.d/00-display-host"
+  plant_compiled_dconf_db "$1" "$2" >/dev/null
+}
+
+test_remove_no_idle_lock_removes_an_older_release_keyfile_for_a_created_account() {
+  local d home shims key
+  require_no_idle_lock "older keyfile, created account" || return 0
+  read -r d home <<<"$(idle_fixture idle-older-created)"
+  shims="$TMP/shims-idle-older-created"; make_dconf_shim "$shims" >/dev/null
+  key="$d/db/dreamconnect-host.d/00-display-host"
+
+  plant_older_release_no_idle_lock "$d" dreamconnect-host "$home" "$shims"
+  no_idle_lock_keyfile_content | cmp -s - "$key" \
+    && { fail "precondition: the planted keyfile must differ from this release's"; return 0; }
+
+  run_remove "$d" dreamconnect-host "$home" "$shims" 1
+  assert_eq "$IDLE_RC" "0" "removing an older keyfile for a created account exits 0 (stderr: $IDLE_OUT)"
+  assert_file_absent "$key" \
+    "an older release's keyfile is removed for an account the installer created — userdel takes the account, so nothing is left to own it"
+  assert_file_absent "$d/db/dreamconnect-host.d" "the emptied <name>.d goes with it"
+  assert_file_absent "$d/db/dreamconnect-host" "and so does the compiled db/<name>"
+  assert_file_absent "$d/profile/dreamconnect-host" "the profile is removed as before"
+  [[ "$IDLE_OUT" != *"not the keyfile"* ]] \
+    || fail "no 'not the keyfile' note for a created account (output: $IDLE_OUT)"
+}
+
+test_remove_no_idle_lock_leaves_a_mismatched_keyfile_for_an_adopted_account() {
+  local d home shims key orig created label
+  require_no_idle_lock "older keyfile, adopted account" || return 0
+  shims="$TMP/shims-idle-older-adopted"; make_dconf_shim "$shims" >/dev/null
+
+  for created in 0 none; do
+    label="adopted (created=$created)"
+    read -r d home <<<"$(idle_fixture "idle-older-adopted-$created")"
+    key="$d/db/dreamconnect-host.d/00-display-host"
+    orig="$TMP/idle-older-adopted-$created-key"
+    plant_older_release_no_idle_lock "$d" dreamconnect-host "$home" "$shims"
+    cp "$key" "$orig"
+
+    if [ "$created" = none ]; then
+      run_remove "$d" dreamconnect-host "$home" "$shims"
+    else
+      run_remove "$d" dreamconnect-host "$home" "$shims" "$created"
+    fi
+    assert_eq "$IDLE_RC" "0" "$label: exits 0 (stderr: $IDLE_OUT)"
+    assert_file_exists "$key" "$label: a keyfile the installer did not write is left in place"
+    cmp -s "$orig" "$key" || fail "$label: the left keyfile is byte-identical"
+    assert_file_exists "$d/db/dreamconnect-host" "$label: the compiled db is left with its source"
+    assert_contains "$IDLE_OUT" "not the keyfile the installer wrote" "$label: leaving it says why"
+  done
+}
+
+# created=1 widens only the no-backup branch. A backup beside <name>.d still
+# comes first: a created account whose name already had a policy db gets that
+# db's own keyfile back, and the .bak is consumed rather than stranded beside a
+# deleted keyfile. The cases above never plant a backup, so they cannot see the
+# branch order.
+test_remove_no_idle_lock_restores_a_backup_first_for_a_created_account() {
+  local d home shims key keybak orig_key
+  require_no_idle_lock "backup first, created account" || return 0
+  read -r d home <<<"$(idle_fixture idle-created-bak)"
+  shims="$TMP/shims-idle-created-bak"; make_dconf_shim "$shims" >/dev/null
+  key="$d/db/dreamconnect-host.d/00-display-host"
+  keybak="$d/db/dreamconnect-host.d.dreamconnect.bak"
+  orig_key="$TMP/idle-created-bak-key-orig"
+
+  plant_preexisting_dconf_system_files "$d" dreamconnect-host
+  cp "$key" "$orig_key"
+  run_configure "$d" dreamconnect-host "$home" "$shims"
+  assert_file_exists "$keybak" \
+    "precondition: a keyfile backup beside <name>.d — this is the restore branch"
+
+  run_remove "$d" dreamconnect-host "$home" "$shims" 1
+  assert_eq "$IDLE_RC" "0" "created account: remove over a backup exits 0 (stderr: $IDLE_OUT)"
+  assert_file_exists "$key" "created account: the backed-up keyfile is restored, not deleted"
+  cmp -s "$orig_key" "$key" || fail "created account: the restored keyfile is byte-identical to the original"
+  assert_file_absent "$keybak" "created account: the keyfile backup is consumed, not stranded"
 }
 
 # --- slice 6a: uninstall_host_account + the removal-side reserved-name guard ---
@@ -8379,6 +8492,34 @@ test_install_sh_unpushes_dconf_environment_on_uninstall() {
   return 0
 }
 
+# Issue #107's wiring. The library cases prove remove_no_idle_lock drops an
+# older release's keyfile when told the account was created; they stay green if
+# install.sh never tells it, and then the defect stands. install.sh cannot be run
+# here, so this is a text assertion on the one statement holding the call.
+test_install_sh_passes_created_account_to_remove_no_idle_lock() {
+  local sh ustart removed stmt third_arg_re
+  sh="$HERE/install.sh"
+  assert_file_exists "$sh" "install.sh is present"
+  [ -f "$sh" ] || return 0
+
+  ustart="$(first_code_line "$sh" '^uninstall[(][)]')"
+  [ -n "$ustart" ] || { fail "created-account wiring: no 'uninstall()' definition in install.sh"; return 0; }
+  removed="$(first_code_line "$sh" '(^|[^[:alnum:]_])remove_no_idle_lock' "$ustart")"
+  [ -n "$removed" ] || { fail "created-account wiring: no 'remove_no_idle_lock' call inside uninstall()"; return 0; }
+
+  stmt="$(logical_statement_at "$sh" "$removed")"
+  [ -n "$stmt" ] || { fail "created-account wiring: could not read the statement at install.sh:$removed"; return 0; }
+
+  # The third word after the call, quoted or braced: a CREATED_ACCOUNT anywhere
+  # else in the statement (the warning text, say) does not reach the function.
+  third_arg_re='remove_no_idle_lock[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+"?[$][{]?CREATED_ACCOUNT[}]?"?([[:space:]]|$)'
+  [[ "$stmt" =~ $third_arg_re ]] || \
+    fail "created-account wiring: install.sh:$removed must pass \$CREATED_ACCOUNT as remove_no_idle_lock's third argument — without it a created account keeps an older release's keyfile, <name>.d and the compiled db after userdel (#107). Statement was: [$stmt]"
+  [[ "$stmt" =~ \|\|[[:space:]]*echo[[:space:]]+[^[:space:]] ]] || \
+    fail "created-account wiring: install.sh:$removed must still handle a failure with '|| echo <warning>', never abort the uninstall. Statement was: [$stmt]"
+  return 0
+}
+
 # --- issue #26, breaker lap 2: the unpush must beat disable-linger ------------
 #
 # The test above pins the unpush to BEFORE remove_no_idle_lock, and that bound
@@ -11409,6 +11550,9 @@ for CURRENT in \
   test_configure_no_idle_lock_is_byte_identical_on_a_second_run \
   test_remove_no_idle_lock_reverts_everything_configure_wrote \
   test_remove_no_idle_lock_is_a_no_op_when_nothing_was_configured \
+  test_remove_no_idle_lock_removes_an_older_release_keyfile_for_a_created_account \
+  test_remove_no_idle_lock_leaves_a_mismatched_keyfile_for_an_adopted_account \
+  test_remove_no_idle_lock_restores_a_backup_first_for_a_created_account \
   test_configure_no_idle_lock_gates_only_dconf_update_behind_run \
   test_configure_no_idle_lock_chowns_the_home_files_to_the_account \
   test_configure_no_idle_lock_survives_a_failing_chown \
@@ -11581,6 +11725,7 @@ for CURRENT in \
   test_install_sh_pushes_dconf_environment_after_configure_no_idle_lock \
   test_install_sh_warns_but_does_not_swallow_a_failed_dconf_environment_push \
   test_install_sh_unpushes_dconf_environment_on_uninstall \
+  test_install_sh_passes_created_account_to_remove_no_idle_lock \
   test_install_sh_unpushes_dconf_environment_before_disabling_linger \
   test_install_sh_passes_the_uid_to_uninstall_host_account \
   test_install_sh_removes_the_dangling_enablement_symlink_before_the_unit_file \

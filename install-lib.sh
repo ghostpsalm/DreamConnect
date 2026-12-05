@@ -1373,8 +1373,8 @@ unpush_dconf_environment() {  # name uid
 # an absent file. The environment.d directory itself is never deleted — it may
 # hold drop-ins that are none of our business — but the <name>.d db directory is,
 # once our keyfile is out of it and it is empty.
-remove_no_idle_lock() {  # name home
-  local name="$1" home="$2" dir p
+remove_no_idle_lock() {  # name home [created]
+  local name="$1" home="$2" created="${3:-0}" dir p
 
   # The removal side of configure_no_idle_lock's blast-radius guard, and the
   # sharper half of it: from --uninstall this name comes off a state FILE, so a
@@ -1422,9 +1422,23 @@ remove_no_idle_lock() {  # name home
   # missing between install and uninstall. A restored keyfile leaves the
   # directory non-empty, so the rmdir below then fails harmlessly and the box
   # keeps its db; a keyfile that was ours leaves it empty and it goes, as today.
+  #
+  # The keyfile is the one file whose content has drifted between releases
+  # (favorite-apps in 354a960, enable-animations in 86b3afc), so a box set up by
+  # an older installer fails file_holds and keeps it — and with it <name>.d and
+  # the compiled db, since the rmdir below then fails (#107). For an account the
+  # installer CREATED (created=1) the byte check protects nothing: userdel takes
+  # the account anyway, so with no backup the keyfile goes unconditionally.
+  # Anything but an exact "1", including no argument, keeps the check — the
+  # adopted-account case #65 exists for. Accepted risk: a created account whose
+  # first --uninstall restored a backup and then failed at userdel keeps
+  # install.state, and a second --uninstall deletes that restored original; it
+  # needs a pre-existing keyfile under a name whose account did not yet exist.
   if [ -f "$dir/db/$name.d.dreamconnect.bak" ]; then
     mkdir -p "$dir/db/$name.d"
     mv -f "$dir/db/$name.d.dreamconnect.bak" "$dir/db/$name.d/00-display-host"
+  elif [ "$created" = "1" ] && [ -f "$dir/db/$name.d/00-display-host" ]; then
+    rm -f "$dir/db/$name.d/00-display-host"
   elif no_idle_lock_keyfile_content | file_holds "$dir/db/$name.d/00-display-host"; then
     rm -f "$dir/db/$name.d/00-display-host"
   elif [ -f "$dir/db/$name.d/00-display-host" ]; then

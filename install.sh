@@ -235,8 +235,9 @@ uninstall() {
     # Never fatal: a refusal here (a reserved name in a tampered state file)
     # must not stop the account deletion below, which is the whole point.
     # DCONF_PROFILE was already cleared from the live manager above, so this
-    # deletes a profile nothing is pointing at any more.
-    remove_no_idle_lock "$HOST_ACCOUNT" "$target_home" \
+    # deletes a profile nothing is pointing at any more. CREATED_ACCOUNT lets an
+    # account we created drop an older release's keyfile as well (#107).
+    remove_no_idle_lock "$HOST_ACCOUNT" "$target_home" "$CREATED_ACCOUNT" \
       || echo "!! could not fully revert idle-lock config for $HOST_ACCOUNT — continuing"
     # Unconditional: install.state does not record whether sudo was granted, and
     # leaving a passwordless root rule behind for a deleted account is the worst
