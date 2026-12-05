@@ -10,10 +10,39 @@
     "bash test_gate_verdict.sh",
     "bash agent/test_boot_output.sh"
   ],
-  "auto_merge": false,
+  "auto_merge": true,
   "gate_accepted_skips": [
     "Installer shell tests :: : test_reclaim_stale_shm_frame_leaves_a_file_already_owned_by_the_target_uid_untouched",
     "Installer shell tests :: : test_reclaim_stale_shm_frame_unlinks_a_root_owned_file_under_a_sticky_bit_dir",
     "Python daemon tests :: : test_daemon.TestFrameBufferEnsureStickyBitUnlink.test_ensure_raises_permission_error_for_a_foreign_owned_file_under_sticky_bit_dir"
+  ],
+  "required_checks": [
+    {
+      "name": "gate",
+      "app": "github-actions",
+      "workflow": ".github/workflows/ci.yml"
+    }
+  ],
+  "required_legs": [
+    "Java boot tests",
+    "Python daemon tests",
+    "Python session-discovery tests",
+    "Python supervisor tests",
+    "Python greeter tests",
+    "Python test runner tests",
+    "Installer shell tests",
+    "Agent fixture pin tests",
+    "Agent build shell tests",
+    "Gate verdict tests",
+    "Boot test output format"
+  ],
+  "verification_definition_paths": [
+    "scripts/gate.sh",
+    "run-tests.sh",
+    "gate-lib.sh",
+    "test-harness-lib.sh",
+    "runtime/dc_testrunner.py",
+    "scripts/fetch-test-fixtures.sh",
+    "agent/fixture-lib.sh"
   ]
 }
