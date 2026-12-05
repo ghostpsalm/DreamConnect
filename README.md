@@ -129,6 +129,16 @@ box still logs in automatically and `--uninstall` will not undo that. See
 [troubleshooting](docs/troubleshooting.md#upgraded-box-still-logs-in-automatically--customconfdreamconnectbak-left-behind)
 for the manual cleanup.
 
+If GDM on a backstage box **is** configured for autologin, however that was set
+up (GNOME Settings > Users, or `custom.conf` by hand), the autologin session can
+boot behind the login screen, and then ScreenConnect's picker doesn't list it.
+A backstage install therefore enables `dreamconnect-foreground.service`, which
+runs once at boot. It reads GDM's own config the way GDM does, waits up to five
+minutes for that user's session on `seat0`, and brings the session to the front
+with `loginctl activate`. It never changes GDM's config, does nothing when
+autologin is off, and logs a failure without holding anything else up. This is
+proven against fixtures only. A real reboot has not been observed yet.
+
 > **This runs code as root.** Piping to `sudo bash` trusts GitHub + TLS with no
 > further integrity check. If you'd rather read it first:
 > ```sh
