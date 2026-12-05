@@ -24,19 +24,45 @@
     }
   ],
   "required_legs": [
-    "Java boot tests",
-    "Python daemon tests",
-    "Python session-discovery tests",
-    "Python supervisor tests",
-    "Python greeter tests",
-    "Python start-wait tests",
-    "Python foreground tests",
-    "Python test runner tests",
-    "Installer shell tests",
-    "Agent fixture pin tests",
-    "Agent build shell tests",
-    "Gate verdict tests",
-    "Boot test output format"
+    {
+      "prefix": "Java boot tests :: "
+    },
+    {
+      "prefix": "Python daemon tests :: "
+    },
+    {
+      "prefix": "Python session-discovery tests :: "
+    },
+    {
+      "prefix": "Python supervisor tests :: "
+    },
+    {
+      "prefix": "Python greeter tests :: "
+    },
+    {
+      "prefix": "Python start-wait tests :: "
+    },
+    {
+      "prefix": "Python foreground tests :: "
+    },
+    {
+      "prefix": "Python test runner tests :: "
+    },
+    {
+      "prefix": "Installer shell tests :: "
+    },
+    {
+      "prefix": "Agent fixture pin tests :: "
+    },
+    {
+      "prefix": "Agent build shell tests :: "
+    },
+    {
+      "prefix": "Gate verdict tests :: "
+    },
+    {
+      "prefix": "Boot test output format :: "
+    }
   ],
   "verification_definition_paths": [
     "scripts/gate.sh",
