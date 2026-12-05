@@ -5677,6 +5677,165 @@ test_host_account_removable_refuses_a_reserved_home_however_it_is_spelled() {
   done
 }
 
+# --- issue #108: now_ms, the one millisecond clock ----------------------------
+# On the ubuntu-26.04 runner (uutils coreutils) millisecond readings taken with
+# `date` came back about half a second wrong on a fraction of calls, and a
+# different timing case went red on each run. now_ms reads bash's EPOCHREALTIME
+# instead. These cases run in a CHILD bash: `unset EPOCHREALTIME` strips the
+# variable of its special behaviour for good, and doing that in this harness
+# would quietly move every later timing in the suite onto the date fallback.
+
+NOW_OUT=""
+NOW_ERR=""
+NOW_RC=0
+
+# A `date` that prints <output> and logs every call, so a case can assert the
+# clock never reached it. Echoes the log path.
+make_date_stub() {  # dir output
+  mkdir -p "$1"
+  : > "$1/date.log"
+  printf '#!/bin/sh\necho call >> "%s"\nprintf "%%s\\n" "%s"\n' "$1/date.log" "$2" > "$1/date"
+  chmod +x "$1/date"
+  echo "$1/date.log"
+}
+
+date_stub_calls() {  # log -> how many times the stub ran
+  wc -l < "$1" | tr -d ' '
+}
+
+# now_ms in a child bash, under `set -euo pipefail` and the caller shape the
+# wait functions use, with <stub_dir> first on PATH. <epochrealtime> is "keep"
+# for bash's own clock, "unset" for a bash-4-like shell, or a literal reading.
+# CALLER-HANDLED / CALLER-CONTINUED on stderr tell a refusal that RETURNED from
+# one that aborted the shell before the caller's `||` could run.
+run_now_ms() {  # stub_dir epochrealtime
+  local errf="$1/stderr"
+  NOW_OUT="$(PATH="$1:$PATH" "$BASH" -c '
+               set -euo pipefail
+               . "$1"
+               if [ "$2" != keep ]; then
+                 unset EPOCHREALTIME
+                 [ "$2" = unset ] || EPOCHREALTIME="$2"
+               fi
+               ms="$(now_ms)" || { echo "CALLER-HANDLED" >&2; exit 9; }
+               echo "CALLER-CONTINUED" >&2
+               printf "%s\n" "$ms"
+             ' _ "$LIB" "$2" 2>"$errf")"; NOW_RC=$?
+  NOW_ERR="$(cat "$errf")"
+  return 0
+}
+
+require_now_ms() {  # label
+  declare -F now_ms >/dev/null && return 0
+  fail "$1: now_ms() is not defined"
+  return 1
+}
+
+test_now_ms_reads_epochrealtime_without_running_date() {
+  local d log ref
+  require_now_ms "epochrealtime" || return 0
+  d="$TMP/now-ms-epoch"
+  log="$(make_date_stub "$d" "garbage")"
+  # The reference comes from python3, not `date`: the point is a clock that
+  # does not share the fault under suspicion.
+  ref="$(python3 -c 'import time; print(time.time_ns() // 1000000)')"
+  run_now_ms "$d" keep
+  assert_eq "$NOW_RC" "0" "epochrealtime: now_ms succeeds"
+  case "$NOW_OUT" in
+    ''|*[!0-9]*) fail "epochrealtime: now_ms printed [$NOW_OUT], not a number of milliseconds"; return 0 ;;
+  esac
+  [ "$NOW_OUT" -ge $((ref - 1000)) ] && [ "$NOW_OUT" -le $((ref + 1000)) ] \
+    || fail "epochrealtime: now_ms read $NOW_OUT, more than 1000 ms from the reference $ref"
+  assert_eq "$(date_stub_calls "$log")" "0" "epochrealtime: now_ms ran date with EPOCHREALTIME available"
+}
+
+test_now_ms_ignores_a_locale_comma_separator() {
+  local d log
+  require_now_ms "comma" || return 0
+  d="$TMP/now-ms-comma"
+  log="$(make_date_stub "$d" "garbage")"
+  run_now_ms "$d" "1796455413,210379"
+  assert_eq "$NOW_RC" "0" "comma: now_ms succeeds"
+  assert_eq "$NOW_OUT" "1796455413210" "comma: a de_DE-style reading is seconds and microseconds all the same"
+  assert_eq "$(date_stub_calls "$log")" "0" "comma: now_ms ran date with EPOCHREALTIME set"
+}
+
+test_now_ms_falls_back_to_date_without_epochrealtime() {
+  local d log
+  require_now_ms "fallback" || return 0
+  d="$TMP/now-ms-fallback"
+  log="$(make_date_stub "$d" "1796455413210")"
+  run_now_ms "$d" unset
+  assert_eq "$NOW_RC" "0" "fallback: now_ms succeeds"
+  assert_eq "$NOW_OUT" "1796455413210" "fallback: without EPOCHREALTIME the reading is date's"
+  assert_eq "$(date_stub_calls "$log")" "1" "fallback: date ran exactly once"
+}
+
+test_now_ms_refuses_a_non_numeric_reading() {
+  local d
+  require_now_ms "non-numeric" || return 0
+  d="$TMP/now-ms-garbage"
+  make_date_stub "$d" "12x" >/dev/null
+  run_now_ms "$d" unset
+  assert_eq "$NOW_RC" "9" "non-numeric: the refusal reaches the caller's || as a return"
+  assert_contains "$NOW_ERR" "error: now_ms" "non-numeric: refused in now_ms's own voice"
+  assert_contains "$NOW_ERR" "CALLER-HANDLED" "non-numeric: the caller's || branch ran"
+  assert_not_contains "$NOW_ERR" "CALLER-CONTINUED" "non-numeric: the caller did not walk on"
+  assert_not_contains "$NOW_ERR" "syntax error" "non-numeric: no arithmetic abort"
+  assert_not_contains "$NOW_ERR" "value too great" "non-numeric: no arithmetic abort"
+}
+
+# The wiring, for each wait: a `date` that prints garbage sits first on PATH,
+# so a wait that still read its clock through `date` either breaks out at once
+# or logs the call. Each must sit out its 1 s timeout on now_ms alone.
+test_wait_for_user_bus_reads_its_clock_through_now_ms() {
+  local d log
+  require_wait_for_user_bus "clock" || return 0
+  d="$TMP/now-ms-bus"
+  log="$(make_date_stub "$d/bin" "garbage")"
+  mkdir -p "$d/run"
+  run_wait_bus_with_path "$d/bin" "$d/run" 4242 1 0.05
+  assert_eq "$BUS_RC" "1" "clock: a bus that never appears still fails"
+  assert_contains "$BUS_ERR" "timed out after 1s" "clock: it failed by timing out"
+  [ "$BUS_MS" -ge 900 ] || \
+    fail "clock: returned in ${BUS_MS}ms — the deadline was not a second away, so the wait read a broken clock"
+  assert_eq "$(date_stub_calls "$log")" "0" "clock: wait_for_user_bus ran date for its deadline"
+}
+
+# run_wait_bus with <bin> first on PATH.
+run_wait_bus_with_path() {  # bin runtime_root uid timeout poll_interval
+  local start end
+  start="$(now_ms)"
+  BUS_ERR="$(PATH="$1:$PATH" DC_DRY_RUN= DC_RUNTIME_DIR_ROOT="$2" DC_BUS_POLL_INTERVAL="$5" \
+             wait_for_user_bus "$3" "$4" 2>&1 >/dev/null)"; BUS_RC=$?
+  end="$(now_ms)"
+  BUS_MS=$((end - start))
+  return 0
+}
+
+test_wait_for_user_manager_down_reads_its_clock_through_now_ms() {
+  local d log
+  require_wait_for_user_manager_down "clock" || return 0
+  d="$TMP/now-ms-mgr"
+  make_manager_shim "$d" "active:0" >/dev/null
+  log="$(make_date_stub "$d" "garbage")"
+  run_wait_manager "" "$d" 987 1 0.05
+  assert_manager_failed "clock"
+  [ "$MGR_MS" -ge 900 ] || \
+    fail "clock: returned in ${MGR_MS}ms — the deadline was not a second away, so the wait read a broken clock"
+  assert_eq "$(date_stub_calls "$log")" "0" "clock: wait_for_user_manager_down ran date for its deadline"
+}
+
+# One clock, one fallback. Built from pieces so this case does not count itself.
+test_the_only_date_millisecond_reading_is_now_ms_fallback() {
+  local pat="date +%s"
+  pat="$pat%3N"
+  assert_eq "$(grep -oF -- "$pat" "$LIB" | wc -l | tr -d ' ')" "1" \
+    "install-lib.sh reads milliseconds from date only in now_ms's bash-4 fallback"
+  assert_eq "$(grep -oF -- "$pat" "$SELF" | wc -l | tr -d ' ')" "0" \
+    "test_install.sh times nothing with date; it uses now_ms"
+}
+
 # --- issue #24: wait_for_user_bus --------------------------------------------
 #
 # WHY THIS SLICE EXISTS (issue #24, the observed failure):
@@ -5763,7 +5922,7 @@ BUS_MS=0
 # without a 30-second test.
 run_wait_bus() {  # dry runtime_root uid timeout_or_empty poll_interval
   local start end
-  start="$(date +%s%3N)"
+  start="$(now_ms)"
   if [ -n "$4" ]; then
     BUS_ERR="$(DC_DRY_RUN="$1" DC_RUNTIME_DIR_ROOT="$2" DC_BUS_POLL_INTERVAL="$5" \
                wait_for_user_bus "$3" "$4" 2>&1 >/dev/null)"; BUS_RC=$?
@@ -5771,7 +5930,7 @@ run_wait_bus() {  # dry runtime_root uid timeout_or_empty poll_interval
     BUS_ERR="$(DC_DRY_RUN="$1" DC_RUNTIME_DIR_ROOT="$2" DC_BUS_POLL_INTERVAL="$5" \
                wait_for_user_bus "$3" 2>&1 >/dev/null)"; BUS_RC=$?
   fi
-  end="$(date +%s%3N)"
+  end="$(now_ms)"
   BUS_MS=$((end - start))
   return 0
 }
@@ -5965,11 +6124,11 @@ test_wait_for_user_bus_rejects_an_orphaned_socket_that_refuses_connections() {
 # under test today is an unbounded hang. Exit 124 is the watchdog firing.
 run_wait_bus_guarded() {  # runtime_root uid timeout_arg poll_interval watchdog_seconds
   local start end
-  start="$(date +%s%3N)"
+  start="$(now_ms)"
   BUS_ERR="$(DC_RUNTIME_DIR_ROOT="$1" DC_BUS_POLL_INTERVAL="$4" \
              timeout "$5" bash -c 'set -uo pipefail; . "$1"; wait_for_user_bus "$2" "$3"' \
              _ "$LIB" "$2" "$3" 2>&1 >/dev/null)"; BUS_RC=$?
-  end="$(date +%s%3N)"
+  end="$(now_ms)"
   BUS_MS=$((end - start))
   return 0
 }
@@ -6041,7 +6200,7 @@ test_wait_for_user_bus_accepts_the_documented_maximum_timeout_of_86400() {
 # character, unambiguous, and inside the documented 0..86400 range.
 #
 # WHY, measured on this shell (bash 5.3.9) against the code as it stands today:
-#   arg2="08"   -> `deadline=$(( $(date +%s%3N) + timeout * 1000 ))` reports
+#   arg2="08"   -> `deadline=$(( now + timeout * 1000 ))` reports
 #                  "install-lib.sh: line 392: 08: value too great for base
 #                  (error token is "08")" — 8 is not an octal digit. That is an
 #                  EXPANSION error, not a `return 1`, and it does not reach the
@@ -6075,7 +6234,7 @@ test_wait_for_user_bus_accepts_the_documented_maximum_timeout_of_86400() {
 # whatever the function itself said.
 run_wait_bus_at_call_site() {  # runtime_root uid timeout_arg poll_interval watchdog_seconds
   local start end
-  start="$(date +%s%3N)"
+  start="$(now_ms)"
   BUS_ERR="$(DC_RUNTIME_DIR_ROOT="$1" DC_BUS_POLL_INTERVAL="$4" \
              timeout "$5" bash -c '
                set -euo pipefail
@@ -6084,7 +6243,7 @@ run_wait_bus_at_call_site() {  # runtime_root uid timeout_arg poll_interval watc
                wait_for_user_bus "$2" "$3" || die "the user bus never came up"
                echo "CALL-SITE-CONTINUED" >&2
              ' _ "$LIB" "$2" "$3" 2>&1 >/dev/null)"; BUS_RC=$?
-  end="$(date +%s%3N)"
+  end="$(now_ms)"
   BUS_MS=$((end - start))
   return 0
 }
@@ -6277,7 +6436,7 @@ MGR_MS=0
 # driven by the shim's call count or by the timeout ARGUMENT.
 run_wait_manager() {  # dry shim_dir uid timeout_or_empty poll_interval
   local start end
-  start="$(date +%s%3N)"
+  start="$(now_ms)"
   if [ -n "$4" ]; then
     MGR_ERR="$(DC_DRY_RUN="$1" PATH="$2:$PATH" \
                DC_MANAGER_POLL_INTERVAL="$5" DC_BUS_POLL_INTERVAL="$5" \
@@ -6287,7 +6446,7 @@ run_wait_manager() {  # dry shim_dir uid timeout_or_empty poll_interval
                DC_MANAGER_POLL_INTERVAL="$5" DC_BUS_POLL_INTERVAL="$5" \
                wait_for_user_manager_down "$3" 2>&1 >/dev/null)"; MGR_RC=$?
   fi
-  end="$(date +%s%3N)"
+  end="$(now_ms)"
   MGR_MS=$((end - start))
   return 0
 }
@@ -6297,12 +6456,12 @@ run_wait_manager() {  # dry shim_dir uid timeout_or_empty poll_interval
 # watchdog firing.
 run_wait_manager_guarded() {  # shim_dir uid timeout_arg poll_interval watchdog_seconds
   local start end
-  start="$(date +%s%3N)"
+  start="$(now_ms)"
   MGR_ERR="$(DC_DRY_RUN= PATH="$1:$PATH" \
              DC_MANAGER_POLL_INTERVAL="$4" DC_BUS_POLL_INTERVAL="$4" \
              timeout "$5" bash -c 'set -uo pipefail; . "$1"; wait_for_user_manager_down "$2" "$3"' \
              _ "$LIB" "$2" "$3" 2>&1 >/dev/null)"; MGR_RC=$?
-  end="$(date +%s%3N)"
+  end="$(now_ms)"
   MGR_MS=$((end - start))
   return 0
 }
@@ -6315,7 +6474,7 @@ run_wait_manager_guarded() {  # shim_dir uid timeout_arg poll_interval watchdog_
 # branch it would have taken.
 run_wait_manager_at_call_site() {  # shim_dir uid timeout_arg poll_interval watchdog_seconds
   local start end
-  start="$(date +%s%3N)"
+  start="$(now_ms)"
   MGR_ERR="$(DC_DRY_RUN= PATH="$1:$PATH" \
              DC_MANAGER_POLL_INTERVAL="$4" DC_BUS_POLL_INTERVAL="$4" \
              timeout "$5" bash -c '
@@ -6324,7 +6483,7 @@ run_wait_manager_at_call_site() {  # shim_dir uid timeout_arg poll_interval watc
                wait_for_user_manager_down "$2" "$3" || { echo "CALLER-HANDLED" >&2; exit 9; }
                echo "CALLER-CONTINUED" >&2
              ' _ "$LIB" "$2" "$3" 2>&1 >/dev/null)"; MGR_RC=$?
-  end="$(date +%s%3N)"
+  end="$(now_ms)"
   MGR_MS=$((end - start))
   return 0
 }
@@ -6651,12 +6810,12 @@ test_wait_for_user_manager_down_refuses_a_timeout_just_past_the_cap() {
 # timeout, and exit 124 is what makes that visible instead of merely slow.
 run_wait_manager_guarded_dry() {  # dry shim_dir uid timeout_arg poll_interval watchdog_seconds
   local start end
-  start="$(date +%s%3N)"
+  start="$(now_ms)"
   MGR_ERR="$(DC_DRY_RUN="$1" PATH="$2:$PATH" \
              DC_MANAGER_POLL_INTERVAL="$5" DC_BUS_POLL_INTERVAL="$5" \
              timeout "$6" bash -c 'set -uo pipefail; . "$1"; wait_for_user_manager_down "$2" "$3"' \
              _ "$LIB" "$3" "$4" 2>&1 >/dev/null)"; MGR_RC=$?
-  end="$(date +%s%3N)"
+  end="$(now_ms)"
   MGR_MS=$((end - start))
   return 0
 }
@@ -6851,16 +7010,18 @@ test_install_sh_aborts_the_install_when_the_user_bus_never_comes_up() {
 # NOT A SHIM, for the absent case: PATH is narrowed to a directory holding
 # nothing but symlinks to what wait_for_user_bus itself shells out to, so python3
 # is GENUINELY missing rather than faked by an exit code. Emptying PATH entirely
-# was ruled out — it takes date and sleep with it, and the function would then
-# fail for a reason that has nothing to do with the probe.
+# was ruled out — it takes sleep with it, and the function would then fail for
+# a reason that has nothing to do with the probe.
 
-# The bin directory that child shell runs inside. date and sleep are what the
-# poll loop shells out to and bash is what runs it; <python3_kind> decides what
-# the probe finds: absent, unexecutable, or broken-but-executable.
+# The bin directory that child shell runs inside. sleep is what the poll loop
+# shells out to and bash is what runs it; <python3_kind> decides what the probe
+# finds: absent, unexecutable, or broken-but-executable. `date` is deliberately
+# absent (#108): the clock is now_ms, read from bash's own EPOCHREALTIME, and a
+# PATH without date is what proves the wait never shells out for it.
 make_probe_bin() {  # dir python3_kind
   local tool src
   mkdir -p "$1"
-  for tool in date sleep bash; do
+  for tool in sleep bash; do
     src="$(command -v "$tool")" || { fail "probe fixture: no $tool on PATH"; return 1; }
     ln -sf "$src" "$1/$tool"
   done
@@ -6894,17 +7055,17 @@ make_probe_bin() {  # dir python3_kind
 # samples are noisier than one, and the second can land on a quieter instant
 # than the first. The child writes its elapsed ms to a file because its stdout
 # is the function's and is discarded, and its stderr is BUS_ERR, whose wording
-# the assertions below match against. `date` is reachable on the narrowed PATH
-# because make_probe_bin symlinks it for the poll loop's sake.
+# the assertions below match against. The child times the call with now_ms,
+# which needs no `date` on the narrowed PATH (#108).
 run_wait_bus_on_path() {  # bin runtime_root uid timeout_arg poll_interval watchdog_seconds
   local elapsed_file="$TMP/bus-probe-elapsed" ms
   rm -f "$elapsed_file"
   BUS_ERR="$(DC_RUNTIME_DIR_ROOT="$2" DC_BUS_POLL_INTERVAL="$5" \
              timeout "$6" env PATH="$1" "$1/bash" -c \
                'set -uo pipefail; hash -r; . "$1"
-                start="$(date +%s%3N)"
+                start="$(now_ms)"
                 wait_for_user_bus "$2" "$3"; rc=$?
-                end="$(date +%s%3N)"
+                end="$(now_ms)"
                 printf "%s\n" "$((end - start))" > "$4"
                 exit "$rc"' \
              _ "$LIB" "$3" "$4" "$elapsed_file" 2>&1 >/dev/null)"; BUS_RC=$?
@@ -7426,9 +7587,9 @@ test_xprobe_wrapper_short_circuits_a_display_already_known_dead() {
   # reason, and the budget below could not tell the two apart.
   assert_file_exists "$d/run/dreamconnect-xprobe/_1025" \
     "the first probe of a hanging display must leave a memo behind"
-  start="$(date +%s%3N)"
+  start="$(now_ms)"
   run_xprobe "$d" ":1025"                      # second must be instant
-  end="$(date +%s%3N)"
+  end="$(now_ms)"
   elapsed=$((end - start))
   [ "$XP_RC" -ne 0 ] || fail "a cached dead display must keep failing"
   [ "$elapsed" -lt 500 ] || \
@@ -11495,6 +11656,13 @@ for CURRENT in \
   test_resolve_host_identity_never_hands_the_caller_a_shifted_home \
   test_host_account_removable_refuses_a_reserved_home_however_it_is_spelled \
   test_library_defines_wait_for_user_bus \
+  test_now_ms_reads_epochrealtime_without_running_date \
+  test_now_ms_ignores_a_locale_comma_separator \
+  test_now_ms_falls_back_to_date_without_epochrealtime \
+  test_now_ms_refuses_a_non_numeric_reading \
+  test_wait_for_user_bus_reads_its_clock_through_now_ms \
+  test_wait_for_user_manager_down_reads_its_clock_through_now_ms \
+  test_the_only_date_millisecond_reading_is_now_ms_fallback \
   test_wait_for_user_bus_returns_zero_when_the_socket_already_exists \
   test_wait_for_user_bus_returns_zero_when_the_socket_appears_while_polling \
   test_wait_for_user_bus_fails_when_the_socket_never_appears \
