@@ -831,6 +831,44 @@ remove_accountsservice_marker() {  # name
   fi
 }
 
+# --- the clock ----------------------------------------------------------------
+# Milliseconds since the epoch, for the wait deadlines below and the tests that
+# time them (#108). Read from bash's own $EPOCHREALTIME (bash >= 5.0), never an
+# external `date`: on the ubuntu-26.04 runner, which ships uutils coreutils,
+# millisecond readings from `date`'s %3N came back about half a second wrong on a fraction of
+# calls — suspected to be %3N truncating the nanoseconds after dropping their
+# leading zeros, unconfirmed — so wait_for_user_manager_down could give up early
+# and hand `userdel -r` a manager that is still running.
+#
+# Every non-digit is stripped rather than splitting on ".": bash formats the
+# separator per LC_NUMERIC, and under de_DE it is a comma. The fraction is
+# always six digits, so what is left is microseconds; 10# keeps a reading from
+# ever being taken as octal. `date` remains only as the fallback for bash 4,
+# where EPOCHREALTIME is an ordinary unset variable — failing there would turn
+# a best-effort RHEL 8 host into a broken install for a fault it does not have.
+#
+# Either reading is checked before it reaches `$(( ))`, where a non-number
+# aborts the shell under `set -u` rather than returning, so the caller's
+# `|| return 1` would never run. The length cap keeps it inside 64 bits.
+now_ms() {
+  local raw="${EPOCHREALTIME:-}"
+  if [ -n "$raw" ]; then
+    raw="${raw//[!0-9]/}"
+    if ! [[ "$raw" =~ ^[0-9]{16,18}$ ]]; then
+      echo "error: now_ms: EPOCHREALTIME '${EPOCHREALTIME:-}' is not seconds and microseconds" >&2
+      return 1
+    fi
+    echo "$(( 10#$raw / 1000 ))"
+    return 0
+  fi
+  raw="$(date +%s%3N)" || raw=""
+  if ! [[ "$raw" =~ ^[0-9]{13,18}$ ]]; then
+    echo "error: now_ms: date gave '$raw', not milliseconds since the epoch" >&2
+    return 1
+  fi
+  echo "$(( 10#$raw ))"
+}
+
 # --- the user bus -----------------------------------------------------------
 # `loginctl enable-linger` starts user@<uid>.service ASYNCHRONOUSLY, so the very
 # next `systemctl --user` can run before /run/user/<uid>/bus exists and dies with
@@ -870,7 +908,7 @@ finally:
 
 wait_for_user_bus() {  # uid [timeout_seconds]
   local uid="${1:-}" timeout="${2:-30}" interval="${DC_BUS_POLL_INTERVAL:-0.2}"
-  local bus deadline probe
+  local bus deadline probe now
 
   # timeout_seconds is input, and a bad one must be refused in this function's
   # own voice rather than reaching the arithmetic below, where a non-numeric
@@ -899,7 +937,8 @@ wait_for_user_bus() {  # uid [timeout_seconds]
   bus="${DC_RUNTIME_DIR_ROOT:-/run/user}/$uid/bus"
   # Milliseconds, because the poll interval is a fraction of a second and a
   # whole-second deadline could expire a few ms after the wait began.
-  deadline=$(( $(date +%s%3N) + timeout * 1000 ))
+  now="$(now_ms)" || return 1
+  deadline=$(( now + timeout * 1000 ))
   while :; do
     if [ -S "$bus" ]; then
       # `probe=0; ... || probe=$?`, not `bus_socket_is_live; probe=$?`: install.sh
@@ -924,7 +963,8 @@ wait_for_user_bus() {  # uid [timeout_seconds]
            return 1 ;;
       esac
     fi
-    [ "$(date +%s%3N)" -lt "$deadline" ] || break
+    now="$(now_ms)" || return 1
+    [ "$now" -lt "$deadline" ] || break
     sleep "$interval"
   done
   echo "error: timed out after ${timeout}s waiting for the user bus of uid $uid ($bus);" \
@@ -945,7 +985,7 @@ wait_for_user_bus() {  # uid [timeout_seconds]
 wait_for_user_manager_down() {  # uid [timeout_seconds]
   local uid="${1:-}" timeout="${2:-30}"
   local interval="${DC_MANAGER_POLL_INTERVAL:-${DC_BUS_POLL_INTERVAL:-0.2}}"
-  local state deadline
+  local state deadline now
 
   # A blank or non-numeric uid makes "user@$uid.service" a syntactically
   # invalid unit name. Real systemd prints NOTHING on stdout for that — unlike
@@ -976,7 +1016,8 @@ wait_for_user_manager_down() {  # uid [timeout_seconds]
   # for it could only burn the whole timeout on its way to a meaningless failure.
   [ "${DC_DRY_RUN:-}" = "1" ] && return 0
 
-  deadline=$(( $(date +%s%3N) + timeout * 1000 ))
+  now="$(now_ms)" || return 1
+  deadline=$(( now + timeout * 1000 ))
   while :; do
     # The STATE STRING on stdout, never the exit status. `systemctl is-active`
     # answers "deactivating" — a unit part-way through stopping, MainPID still
@@ -989,7 +1030,8 @@ wait_for_user_manager_down() {  # uid [timeout_seconds]
     case "$state" in
       inactive|failed) return 0 ;;
     esac
-    [ "$(date +%s%3N)" -lt "$deadline" ] || break
+    now="$(now_ms)" || return 1
+    [ "$now" -lt "$deadline" ] || break
     sleep "$interval"
   done
   echo "error: timed out after ${timeout}s waiting for user@$uid.service to stop;" \
