@@ -31,6 +31,29 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             python3-gi gir1.2-glib-2.0 gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base
 
+      # Evidence for #108, never a verdict: on ubuntu-26.04 (uutils coreutils)
+      # millisecond timings taken with `date` came back ~500 ms wrong on some
+      # calls. The installer now reads bash's EPOCHREALTIME through now_ms; this
+      # records whether the runner's `date` really gets %3N wrong. One call
+      # prints %3N and %N of the SAME instant, so any disagreement is the fault
+      # itself, not two readings taken apart.
+      - name: Probe the runner's date %3N (#108)
+        continue-on-error: true
+        run: |
+          date --version 2>&1 | head -1 || true
+          bash --version | head -1 || true
+          bad=0 shown=0
+          for _ in $(seq 2000); do
+            read -r ms full < <(date '+%s%3N %s.%N') || continue
+            frac="${full#*.}"
+            if [ "${#frac}" -ne 9 ] || [ "$ms" != "${full%%.*}${frac:0:3}" ]; then
+              bad=$((bad + 1))
+              if [ "$shown" -lt 5 ]; then echo "mismatch: %s%3N=$ms %s.%N=$full"; shown=$((shown + 1)); fi
+            fi
+          done
+          echo "date %3N disagreed with %N on $bad of 2000 samples"
+          true
+
       - name: Gate
         run: |
           set -o pipefail
