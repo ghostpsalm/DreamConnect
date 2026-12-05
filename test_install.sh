@@ -7222,7 +7222,13 @@ test_xprobe_wrapper_gives_up_on_a_hanging_display_whatever_its_number() {
   for disp in ":1" ":1025" ":42"; do
     d="$TMP/xprobe-hang${disp//:/_}"
     stage_xprobe "$d"
-    fake_tool "$d/real/xdpyinfo" 'sleep 30'
+    # `exec`, so the hanging tool is ONE process, as the real xdpyinfo is. With a
+    # bare `sleep 30` the fake is a shell with a sleep child, and whether that
+    # child dies with it is up to the `timeout` implementation: GNU signals the
+    # whole process group, but uutils (coreutils on ubuntu-26.04, the CI runner)
+    # kills only its direct child. The orphaned sleep then holds `$(...)`'s pipe
+    # for the full 30 s, and this case went red on CI with the wrapper correct.
+    fake_tool "$d/real/xdpyinfo" 'exec sleep 30'
     start=$SECONDS
     run_xprobe "$d" "$disp"
     elapsed=$((SECONDS - start))
@@ -7246,7 +7252,7 @@ test_xprobe_wrapper_short_circuits_a_display_already_known_dead() {
   [ -f "$XPROBE" ] || return 0
   d="$TMP/xprobe-cache"
   stage_xprobe "$d"
-  fake_tool "$d/real/xdpyinfo" 'sleep 30'
+  fake_tool "$d/real/xdpyinfo" 'exec sleep 30'   # one process: see above
   run_xprobe "$d" ":1025"                      # first probe pays the timeout
   # The memo must be there before the second probe is timed: a wrapper that
   # stopped finding the fake tool would also return "fast", for the wrong
