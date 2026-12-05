@@ -1,0 +1,22 @@
+[Unit]
+Description=dreamconnect: bring GDM's autologin session to the front at boot
+Documentation=https://github.com/ghostpsalm/DreamConnect
+# logind is what we read and drive, and the autologin session is GDM's to
+# create, so there is nothing to look for before either is up. The script polls
+# for the session itself, which covers GDM starting before it has logged in.
+After=systemd-logind.service display-manager.service
+Wants=systemd-logind.service
+
+[Service]
+Type=simple
+# Root, because activating another user's session needs it. It only reads GDM's
+# config; whether autologin is on is the operator's decision, never ours.
+ExecStart=/usr/bin/python3 @INSTALL_DIR@/runtime/dreamconnect_foreground.py
+# No Restart=: this is a once-per-boot action that always exits 0 and logs its
+# own failures. Restarting it would re-run activation long after boot, which
+# could pull the console away from whoever is using it by then.
+
+[Install]
+# Enabled only by a backstage install. Nothing depends on it, so a failure here
+# cannot hold up the daemons or the backstage session.
+WantedBy=graphical.target

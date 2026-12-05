@@ -9746,6 +9746,108 @@ test_uninstall_disables_and_removes_the_register_unit() {
     fail "uninstall: the unit file /etc/systemd/system/dreamconnect-register@.service is never removed"
 }
 
+# --- the autologin session brought to the front (#104) -----------------------
+# The behaviour itself is runtime/test_foreground.py's. These hold the wiring:
+# without it the script ships and nothing ever runs it.
+FOREGROUND_UNIT="$HERE/systemd/dreamconnect-foreground.service"
+
+test_foreground_unit_runs_the_script_once_per_boot() {
+  local u="$FOREGROUND_UNIT"
+  [ -f "$u" ] || { fail "systemd/dreamconnect-foreground.service does not exist"; return 0; }
+  assert_contains "$(unit_directive Service ExecStart "$u")" "@INSTALL_DIR@/runtime/dreamconnect_foreground.py" \
+    "the unit runs the deployed script"
+  assert_contains "$(unit_directive Unit After "$u")" "systemd-logind.service" \
+    "ordered after logind: it is what the script reads and drives"
+  [ -n "$(unit_directive Install WantedBy "$u")" ] || \
+    fail "the unit has no [Install] WantedBy, so enabling it does nothing at boot"
+  # A restarting unit re-runs activation long after boot, when it can pull the
+  # console away from whoever is at it.
+  [ -z "$(unit_directive Service Restart "$u")" ] || \
+    fail "the unit must not restart: activation is a once-per-boot action"
+}
+
+test_install_sh_deploys_the_foreground_script_and_unit() {
+  local sh
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  [ -n "$(first_code_line "$sh" 'install .*-m 0755 .*runtime/dreamconnect_foreground\.py')" ] || \
+    fail "call site: install.sh never deploys runtime/dreamconnect_foreground.py, so the unit's ExecStart is missing"
+  [ -n "$(render_statement_for "$sh" dreamconnect-foreground.service)" ] || \
+    fail "call site: install.sh never renders dreamconnect-foreground.service into /etc/systemd/system"
+}
+
+# Enabled only by a backstage install, and never started by any install: install
+# time is not boot, and an activation then could switch the human's console.
+test_install_sh_enables_the_foreground_unit_only_for_backstage() {
+  local sh range ustart uend line enabled=0
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  range="$(func_range "$sh" uninstall)"
+  ustart="${range% *}"; uend="${range#* }"
+  [ -n "$range" ] || { ustart=0; uend=0; }
+  for line in $(awk -v us="$ustart" -v ue="$uend" \
+      '/systemctl[[:space:]]+enable[[:space:]]+.*dreamconnect-foreground/ \
+       && $0 !~ /^[[:space:]]*#/ && !(NR > us && NR < ue) { print NR }' "$sh"); do
+    enabled=$((enabled + 1))
+    assert_eq "$(guarded_by_backstage "$sh" "$line")" "yes" \
+      "install.sh:$line enables dreamconnect-foreground outside the backstage branch — an attended install must not activate sessions at boot"
+    assert_not_contains "$(logical_statement_at "$sh" "$line")" "--now" \
+      "install.sh:$line starts dreamconnect-foreground at install time"
+  done
+  [ "$enabled" -gt 0 ] || \
+    fail "call site: install.sh never enables dreamconnect-foreground.service, so the autologin session stays behind the greeter after boot"
+}
+
+test_install_sh_never_starts_the_foreground_unit_at_install() {
+  local sh range ustart uend started
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  range="$(func_range "$sh" uninstall)"
+  ustart="${range% *}"; uend="${range#* }"
+  [ -n "$range" ] || { ustart=0; uend=0; }
+  started="$(awk -v us="$ustart" -v ue="$uend" \
+      '/systemctl[[:space:]]+(start|restart|reload-or-restart|try-restart)[[:space:]]+.*dreamconnect-foreground/ \
+       && $0 !~ /^[[:space:]]*#/ && !(NR > us && NR < ue) { print NR; exit }' "$sh")"
+  [ -z "$started" ] || \
+    fail "install.sh:$started starts dreamconnect-foreground at install time — activating a session now could switch the console away from the human at it"
+}
+
+# A box re-installed in classic mode must stop doing it at the next boot.
+test_install_sh_disables_the_foreground_unit_on_a_classic_install() {
+  local sh range ustart uend line found=0
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  range="$(func_range "$sh" uninstall)"
+  ustart="${range% *}"; uend="${range#* }"
+  [ -n "$range" ] || { ustart=0; uend=0; }
+  for line in $(awk -v us="$ustart" -v ue="$uend" \
+      '/systemctl[[:space:]]+disable[[:space:]]+.*dreamconnect-foreground/ \
+       && $0 !~ /^[[:space:]]*#/ && !(NR > us && NR < ue) { print NR }' "$sh"); do
+    [ "$(guarded_by_backstage "$sh" "$line")" = "no" ] && found=1
+  done
+  [ "$found" -eq 1 ] || \
+    fail "call site: a classic install never disables dreamconnect-foreground.service, so a box moved off backstage keeps activating sessions at boot"
+}
+
+test_uninstall_disables_and_removes_the_foreground_unit() {
+  local sh range start end disabled removed
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  range="$(func_range "$sh" uninstall)"
+  [ -n "$range" ] || { fail "install.sh has no uninstall() to scope this to"; return 0; }
+  start="${range% *}"; end="${range#* }"
+
+  disabled="$(awk -v s="$start" -v e="$end" \
+    'NR > s && NR < e && $0 !~ /^[[:space:]]*#/ && /systemctl.*disable.*dreamconnect-foreground/ { print NR; exit }' "$sh")"
+  [ -n "$disabled" ] || \
+    fail "uninstall: nothing disables dreamconnect-foreground.service — its enablement symlink dangles once the unit file is gone"
+
+  removed="$(awk -v s="$start" -v e="$end" \
+    'NR > s && NR < e && $0 !~ /^[[:space:]]*#/ && /dreamconnect-foreground\.service/ && /rm|unlink/ { print NR; exit }' "$sh")"
+  [ -n "$removed" ] || \
+    fail "uninstall: the unit file /etc/systemd/system/dreamconnect-foreground.service is never removed"
+}
+
 # register_label parsed HOST_ACCOUNT with its own sed (FIRST match) while the
 # rest of the codebase uses read_install_state (LAST match). A duplicated key
 # made them disagree, and the disagreement is not cosmetic: a human's session
@@ -11465,6 +11567,12 @@ for CURRENT in \
   test_install_sh_enables_registration_only_for_backstage \
   test_classic_install_needs_no_registry_at_all \
   test_uninstall_disables_and_removes_the_register_unit \
+  test_foreground_unit_runs_the_script_once_per_boot \
+  test_install_sh_deploys_the_foreground_script_and_unit \
+  test_install_sh_enables_the_foreground_unit_only_for_backstage \
+  test_install_sh_never_starts_the_foreground_unit_at_install \
+  test_install_sh_disables_the_foreground_unit_on_a_classic_install \
+  test_uninstall_disables_and_removes_the_foreground_unit \
   test_register_label_agrees_with_the_state_reader_on_a_duplicated_key \
   test_register_label_survives_a_crlf_state_file \
   test_reclaim_stale_shm_frame_unlinks_a_root_owned_file_under_a_sticky_bit_dir \
