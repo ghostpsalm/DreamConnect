@@ -21,10 +21,11 @@ keeps the greeter running permanently, so its dead socket is present the whole
 time — verified on Fedora 44 / GNOME 50.2, where `xdpyinfo :1024` answers and
 `xdpyinfo :1025` never returns.
 
-This is a pre-existing Xwayland quirk, **not** the agent: the probe hangs
-identically with the DreamConnect daemon stopped, and no Java is in that shell
-probe path. See ROADMAP item **B1** for the open question of whether this is
-inherent ScreenConnect behavior or specific to a given host.
+This is pre-existing GNOME/Xwayland behaviour, **not** the agent: the probe
+hangs identically with the DreamConnect daemon stopped, and no Java is in that
+shell probe path. ROADMAP item **B1** records this as answered: the hang is
+ScreenConnect's (no per-probe timeout), the dead socket is GNOME's, and so the
+wrapper below is permanent.
 
 **Fix (applied by `install.sh`):** install the probe tools and a wrapper
 (`host-fixes/xprobe-skip-broken-display.sh`) into `/usr/local/bin` — ahead of
