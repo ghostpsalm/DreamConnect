@@ -55,7 +55,10 @@ full per-command coverage.
 - Keymap assumes a US-ish physical layout; non-US layouts, dead keys, and some
   keypad keys may be imperfect → [H1](#h1--keymap-fidelity).
 - Single monitor only; multi-monitor is untested → [H2](#h2--multi-monitor).
-- Requires a host workaround for a broken Xwayland `:1` display → [B1](#b1--broken-xwayland-1-display).
+- ScreenConnect's display probe hangs on the dead `GNOME_SETUP_DISPLAY` socket
+  every gnome-shell publishes (not only `:1`); `install.sh` installs a permanent,
+  behaviour-keyed probe wrapper automatically. Verified on Fedora 44 / GNOME 50.2
+  only → [B1](#b1--broken-xwayland-1-display).
 
 ---
 
@@ -201,30 +204,45 @@ values, ~35 are host-side UI; only a handful act on the guest). Open items:
 ### Bugfixes & investigations
 
 #### B1 — Broken Xwayland `:1` display
-**Status:** worked around, root cause open · **Priority:** medium
+**Status:** ✅ RESOLVED — permanent shim · **Priority:** —
 
-This host has a second Xwayland display `:1` whose socket accepts X connections
-but never completes the handshake. ScreenConnect's own display detection
-(`getDisplayInfos`) probes every display it finds and hangs on `:1`, which froze
-the session periodically and blocked startup. v1.0 ships a wrapper
-(`host-fixes/xprobe-skip-broken-display.sh`) that makes `:1` probes fail
-instantly while `:0` works normally.
+ScreenConnect's display detection (`getDisplayInfos`) probes every X display it
+finds and hung on one whose socket accepts X connections but never completes the
+handshake, which froze the session periodically and blocked startup. This was
+first seen as a second Xwayland display `:1` on this host, and v1.0 shipped a
+wrapper (`host-fixes/xprobe-skip-broken-display.sh`) that made `:1` probes fail
+instantly while `:0` worked normally.
 
-*Open question — is this a ConnectWise trait or unique to this device?* Two
-separable parts to pin down:
+**The dead socket is the `GNOME_SETUP_DISPLAY` every `gnome-shell` publishes**
+alongside the display it actually serves. Xwayland accepts on both but answers
+only the first. The number is not fixed: a shell on `:0` publishes `:1`, and the
+GDM greeter on `:1024` publishes `:1025`. Verified on Fedora 44 / GNOME 50.2,
+where `xdpyinfo :1024` answers and `xdpyinfo :1025` never returns. Other distros
+and GNOME versions are expected to behave the same, since this is mutter's own
+behaviour, but that has not been tested.
+
+*Answered — is this a ConnectWise trait or unique to this device?* Both of its
+separable parts are settled:
 - **The hang-on-probe behavior is ScreenConnect's**: its display probe has no
-  per-command timeout, so *any* unresponsive X display will freeze it. That is
-  reproducible in principle on any host with a stuck display.
-- **The broken `:1` itself** may be specific to this box's GNOME/Xwayland (or
-  `gnome-remote-desktop`) configuration. Current lean: the same Xwayland process
-  serves both `:0` and `:1`, so `:1` is likely a secondary/virtual display that
-  was set up but is not driven.
+  per-probe timeout, so *any* unresponsive X display will freeze it.
+- **The dead socket is GNOME's**, not this box's configuration: two different
+  shells on one box (the session on `:0` and the greeter on `:1024`) each
+  produced one. The earlier lean — that `:1` was a secondary/virtual display set
+  up but not driven — was close, but wrong about the cause.
 
-*To investigate:* reproduce on a clean Fedora GNOME/Wayland VM (does a `:1`
-appear at all? does it hang?); check whether `gnome-remote-desktop`'s
-headless/virtual-monitor sessions create it; and confirm whether removing the
-dummy-plug/RDP configuration makes `:1` go away. Outcome decides whether the
-wrapper is a permanent shim or a one-host quirk.
+The wrapper is therefore a **permanent shim**, not a one-host quirk. `install.sh`
+installs it; it bounds every probe with `timeout` and remembers, for five
+minutes, any display that failed to answer. It keys on behaviour, never on a
+display number: the v1.0 version hardcoded `:1` and missed the greeter's `:1025`
+entirely.
+
+The planned investigation — a clean Fedora GNOME/Wayland VM, checking whether
+`gnome-remote-desktop` creates the display, removing the dummy-plug/RDP
+configuration — is no longer needed: the socket comes from gnome-shell itself,
+and the question it was meant to settle (permanent shim or one-host quirk) is
+answered. Documented in [`docs/troubleshooting.md`](docs/troubleshooting.md)
+("Agent shows offline on the portal…") and
+[`docs/wayland-headless-capture.md`](docs/wayland-headless-capture.md), point 3.
 
 ### Hardening
 
