@@ -46,10 +46,13 @@ is a second implementation of that interface, not a second protocol.
 ## Enabling it
 
 Greeter mode is **opt-in**. It runs a local RDP listener, which is a deployment
-decision, not a default.
+decision, not a default. The installer deploys both files it needs in every
+mode, so on an installed box they are under `/opt/dreamconnect/runtime/` (the
+default `INSTALL_DIR`); deploying them enables nothing. From a checkout, run the
+same commands as `runtime/…` instead.
 
 ```sh
-sudo runtime/dreamconnect-greeter-provision.sh enable        # default port 3389
+sudo /opt/dreamconnect/runtime/dreamconnect-greeter-provision.sh enable        # default port 3389
 ```
 
 That generates the TLS key/cert as the `gnome-remote-desktop` user, generates a
@@ -64,12 +67,12 @@ only control.
 Then run the daemon in greeter mode:
 
 ```sh
-dreamconnect_daemon.py --greeter \
+/opt/dreamconnect/runtime/dreamconnect_daemon.py --greeter \
     --rdp-password-file /etc/dreamconnect/greeter-rdp.pw \
     --greeter-size 1920x1080
 ```
 
-To remove it entirely: `sudo runtime/dreamconnect-greeter-provision.sh disable`.
+To remove it entirely: `sudo /opt/dreamconnect/runtime/dreamconnect-greeter-provision.sh disable`.
 
 ## Session lifecycle — measured, not assumed
 

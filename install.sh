@@ -547,6 +547,14 @@ install -o root -g root -m 0755 "$HERE/runtime/dreamconnect_foreground.py" "$INS
 # the supervisor on is a `systemctl enable --now` and never a missing file (#113).
 install -o root -g root -m 0755 "$HERE/runtime/dreamconnect_sessiond.py" "$INSTALL_DIR/runtime/"
 install -o root -g root -m 0755 "$HERE/runtime/dreamconnect_discovery.py" "$INSTALL_DIR/runtime/"
+# Greeter mode: the module the daemon imports lazily under --greeter, and the
+# script that provisions the local RDP listener. Deployed in both modes on the
+# same rule as the supervisor (#113), so greeter mode stays an opt-in at run
+# time (`provision enable`, then `--greeter`) and never a ModuleNotFoundError
+# (#116). Deploying them enables nothing, and python-xlib stays off the
+# dependency path because the import is still lazy.
+install -o root -g root -m 0755 "$HERE/runtime/dreamconnect_greeter.py" "$INSTALL_DIR/runtime/"
+install -o root -g root -m 0755 "$HERE/runtime/dreamconnect-greeter-provision.sh" "$INSTALL_DIR/runtime/"
 if [ "$BACKSTAGE" -eq 1 ]; then
   ln -sf "$INSTALL_DIR/runtime/dreamconnect-session" /usr/local/bin/dreamconnect-session
 fi

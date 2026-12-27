@@ -10126,11 +10126,9 @@ test_every_path_a_unit_runs_is_deployed_by_install_sh() {
   [ "$checked" -gt 0 ] || fail "no unit under systemd/ names an @INSTALL_DIR@ path, so nothing was checked"
 }
 
-# Top-level imports only. An indented import is lazy and runs on an opt-in path:
-# dreamconnect_daemon.py imports dreamconnect_greeter only under --greeter, and
-# greeter mode is provisioned by hand, not by install.sh. Holding that import
-# here would make this ticket decide greeter mode's deployment, which it does
-# not.
+# Top-level imports only. An indented import is lazy and runs on an opt-in path
+# (dreamconnect_daemon.py imports dreamconnect_greeter only under --greeter); it
+# is held by the next test, by name, rather than by loosening this pattern.
 test_every_module_a_deployed_script_imports_is_deployed() {
   local sh line script mod checked=0
   sh="$HERE/install.sh"
@@ -10147,6 +10145,72 @@ test_every_module_a_deployed_script_imports_is_deployed() {
     done
   done
   [ "$checked" -gt 0 ] || fail "no deployed runtime script imports a sibling module, so nothing was checked"
+}
+
+# The lazy half of the rail above (#116). An opt-in path is opt-in at run time,
+# not a missing file: `--greeter` on an installed box failed with
+# ModuleNotFoundError because install.sh never deployed dreamconnect_greeter.py.
+# Comment lines are skipped; an indented import inside a docstring would only
+# over-demand a deploy, never hide a missing one. dreamconnect_greeter is
+# required by name, so a reworded import cannot leave this checking nothing.
+test_every_module_a_deployed_script_lazily_imports_is_deployed() {
+  local sh script mod checked=0 saw_greeter=0
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  for script in $(grep -v '^[[:space:]]*#' "$sh" \
+                  | grep -oE '^[[:space:]]*install .*runtime/dreamconnect_[a-z_]+[.]py' \
+                  | grep -oE 'dreamconnect_[a-z_]+[.]py' | sort -u); do
+    [ -f "$HERE/runtime/$script" ] || { fail "install.sh deploys runtime/$script, which does not exist"; continue; }
+    for mod in $(grep -oE '^[[:space:]]+(from|import) dreamconnect_[a-z_]+' "$HERE/runtime/$script" \
+                 | awk '{ print $2 }' | sort -u); do
+      checked=$((checked + 1))
+      [ "$mod" = dreamconnect_greeter ] && saw_greeter=1
+      [ -n "$(deployed_by_install_sh "$sh" "runtime/$mod.py")" ] || \
+        fail "runtime/$script lazily imports $mod, which install.sh never deploys"
+    done
+  done
+  [ "$checked" -gt 0 ] || fail "no deployed runtime script lazily imports a sibling module, so nothing was checked"
+  [ "$saw_greeter" -eq 1 ] || \
+    fail "no deployed runtime script lazily imports dreamconnect_greeter, so the --greeter path was not checked"
+}
+
+# docs/greeter-login.md tells an operator to run installed paths; each must be
+# one install.sh actually deploys, or the documented command fails as written
+# on the box it describes (#116). /opt/dreamconnect is install.sh's default
+# INSTALL_DIR.
+test_every_installed_path_docs_greeter_login_names_is_deployed() {
+  local sh doc rel checked=0
+  sh="$HERE/install.sh"; doc="$HERE/docs/greeter-login.md"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  [ -f "$doc" ] || { fail "docs/greeter-login.md is present"; return 0; }
+  for rel in $(grep -oE '/opt/dreamconnect/[A-Za-z0-9_./-]+' "$doc" \
+               | sed 's#^/opt/dreamconnect/##; s#[.]$##' | grep -v '/$' | sort -u); do
+    checked=$((checked + 1))
+    [ -n "$(deployed_by_install_sh "$sh" "$rel")" ] || \
+      fail "docs/greeter-login.md names /opt/dreamconnect/$rel, which install.sh never deploys"
+  done
+  [ "$checked" -gt 0 ] || fail "docs/greeter-login.md names no /opt/dreamconnect path, so nothing was checked"
+}
+
+# The other half of "works as written" (#116): every flag the documented daemon
+# command passes must be one the deployed daemon's argparse defines, or the
+# command exits with a usage error instead of a ModuleNotFoundError. Read from
+# the command's own lines (up to the closing fence), not the whole doc, which
+# also quotes grdctl and gnome-remote-desktop flags.
+test_every_flag_the_documented_greeter_command_passes_is_one_the_daemon_defines() {
+  local doc daemon flag checked=0 saw_greeter=0
+  doc="$HERE/docs/greeter-login.md"; daemon="$HERE/runtime/dreamconnect_daemon.py"
+  [ -f "$doc" ] || { fail "docs/greeter-login.md is present"; return 0; }
+  [ -f "$daemon" ] || { fail "runtime/dreamconnect_daemon.py is present"; return 0; }
+  for flag in $(awk '/dreamconnect_daemon[.]py --greeter/ { on = 1 } on && /^```/ { on = 0 } on' "$doc" \
+                | grep -oE -- '--[a-z][a-z-]*' | sort -u); do
+    checked=$((checked + 1))
+    [ "$flag" = --greeter ] && saw_greeter=1
+    grep -qF "add_argument(\"$flag\"" "$daemon" || \
+      fail "docs/greeter-login.md passes $flag, which dreamconnect_daemon.py does not define"
+  done
+  [ "$checked" -gt 0 ] || fail "docs/greeter-login.md has no dreamconnect_daemon.py --greeter command, so nothing was checked"
+  [ "$saw_greeter" -eq 1 ] || fail "the documented daemon command does not pass --greeter"
 }
 
 # Enabled only by a backstage install, and never started by any install: install
@@ -12087,6 +12151,9 @@ for CURRENT in \
   test_install_sh_deploys_the_foreground_script_and_unit \
   test_every_path_a_unit_runs_is_deployed_by_install_sh \
   test_every_module_a_deployed_script_imports_is_deployed \
+  test_every_module_a_deployed_script_lazily_imports_is_deployed \
+  test_every_installed_path_docs_greeter_login_names_is_deployed \
+  test_every_flag_the_documented_greeter_command_passes_is_one_the_daemon_defines \
   test_install_sh_enables_the_foreground_unit_only_for_backstage \
   test_install_sh_never_starts_the_foreground_unit_at_install \
   test_install_sh_disables_the_foreground_unit_on_a_classic_install \
