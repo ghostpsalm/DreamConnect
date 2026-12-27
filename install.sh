@@ -542,6 +542,11 @@ install -o root -g root -m 0644 "$HERE/install-lib.sh" "$INSTALL_DIR/install-lib
 install -o root -g root -m 0755 "$HERE/runtime/dreamconnect-register.sh" "$INSTALL_DIR/runtime/"
 # Driven by dreamconnect-foreground.service, which only a backstage install enables.
 install -o root -g root -m 0755 "$HERE/runtime/dreamconnect_foreground.py" "$INSTALL_DIR/runtime/"
+# The session supervisor, run by dreamconnect-sessiond.service, and the module it
+# imports its decisions from. Deployed in both modes, like the unit, so turning
+# the supervisor on is a `systemctl enable --now` and never a missing file (#113).
+install -o root -g root -m 0755 "$HERE/runtime/dreamconnect_sessiond.py" "$INSTALL_DIR/runtime/"
+install -o root -g root -m 0755 "$HERE/runtime/dreamconnect_discovery.py" "$INSTALL_DIR/runtime/"
 if [ "$BACKSTAGE" -eq 1 ]; then
   ln -sf "$INSTALL_DIR/runtime/dreamconnect-session" /usr/local/bin/dreamconnect-session
 fi

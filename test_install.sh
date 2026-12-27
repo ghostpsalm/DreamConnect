@@ -10078,6 +10078,77 @@ test_install_sh_deploys_the_foreground_script_and_unit() {
     fail "call site: install.sh never renders dreamconnect-foreground.service into /etc/systemd/system"
 }
 
+# --- every file a unit runs, and every module it imports, is deployed (#113) --
+# install.sh rendered dreamconnect-sessiond.service for a release and a half
+# while never copying the script its ExecStart names, or the module that script
+# imports, so the supervisor could not start from an installed box at all. The
+# per-feature deploy tests above each name one file, and nothing held the
+# supervisor's. These derive the list from the units and the imports themselves,
+# so the next unit or import cannot ship without its file.
+#
+# Deployment is read as a non-comment `install ... <src> <dest>` line, the form
+# every deploy step in install.sh takes, and it is the DESTINATION that has to
+# put the file where the unit looks: either `$INSTALL_DIR/<relpath>` itself, or
+# `$INSTALL_DIR/<dir>/` with a source of the same basename. Matching the source
+# path alone was the first version of this helper, and a review showed it green
+# for `install "$HERE/runtime/x.py" "$INSTALL_DIR/"`, which lands the file
+# beside the jar and leaves sessiond's import failing exactly as in #113.
+deployed_by_install_sh() {  # install_sh relpath -> line number, or empty
+  awk -v rel="$2" '
+    $0 ~ /^[[:space:]]*#/ || $0 !~ /^[[:space:]]*install[[:space:]]/ { next }
+    {
+      line = $0; gsub(/"/, "", line)
+      n = split(line, f, /[[:space:]]+/)
+      dest = f[n]; src = f[n - 1]
+      dir = rel; sub(/[^\/]*$/, "", dir)           # "runtime/" or ""
+      base = rel; sub(/^.*\//, "", base)
+      srcbase = src; sub(/^.*\//, "", srcbase)
+      if (dest == "$INSTALL_DIR/" rel || (dest == "$INSTALL_DIR/" dir && srcbase == base)) {
+        print NR; exit
+      }
+    }' "$1"
+}
+
+test_every_path_a_unit_runs_is_deployed_by_install_sh() {
+  local sh unit rel checked=0
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  for unit in "$HERE"/systemd/*; do
+    for rel in $(grep -v '^[[:space:]]*#' "$unit" | grep -oE '@INSTALL_DIR@/[A-Za-z0-9_./-]+' \
+                 | sed 's#^@INSTALL_DIR@/##' | sort -u); do
+      checked=$((checked + 1))
+      [ -n "$(deployed_by_install_sh "$sh" "$rel")" ] || \
+        fail "systemd/$(basename "$unit") runs @INSTALL_DIR@/$rel, which install.sh never deploys"
+    done
+  done
+  # A unit renamed off @INSTALL_DIR@ would leave this loop with nothing to check
+  # and print a pass that covered nothing.
+  [ "$checked" -gt 0 ] || fail "no unit under systemd/ names an @INSTALL_DIR@ path, so nothing was checked"
+}
+
+# Top-level imports only. An indented import is lazy and runs on an opt-in path:
+# dreamconnect_daemon.py imports dreamconnect_greeter only under --greeter, and
+# greeter mode is provisioned by hand, not by install.sh. Holding that import
+# here would make this ticket decide greeter mode's deployment, which it does
+# not.
+test_every_module_a_deployed_script_imports_is_deployed() {
+  local sh line script mod checked=0
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  for script in $(grep -v '^[[:space:]]*#' "$sh" \
+                  | grep -oE '^[[:space:]]*install .*runtime/dreamconnect_[a-z_]+[.]py' \
+                  | grep -oE 'dreamconnect_[a-z_]+[.]py' | sort -u); do
+    [ -f "$HERE/runtime/$script" ] || { fail "install.sh deploys runtime/$script, which does not exist"; continue; }
+    for mod in $(grep -oE '^(from|import) dreamconnect_[a-z_]+' "$HERE/runtime/$script" \
+                 | awk '{ print $2 }' | sort -u); do
+      checked=$((checked + 1))
+      [ -n "$(deployed_by_install_sh "$sh" "runtime/$mod.py")" ] || \
+        fail "runtime/$script imports $mod, which install.sh never deploys"
+    done
+  done
+  [ "$checked" -gt 0 ] || fail "no deployed runtime script imports a sibling module, so nothing was checked"
+}
+
 # Enabled only by a backstage install, and never started by any install: install
 # time is not boot, and an activation then could switch the human's console.
 test_install_sh_enables_the_foreground_unit_only_for_backstage() {
@@ -11881,6 +11952,8 @@ for CURRENT in \
   test_uninstall_disables_and_removes_the_register_unit \
   test_foreground_unit_runs_the_script_once_per_boot \
   test_install_sh_deploys_the_foreground_script_and_unit \
+  test_every_path_a_unit_runs_is_deployed_by_install_sh \
+  test_every_module_a_deployed_script_imports_is_deployed \
   test_install_sh_enables_the_foreground_unit_only_for_backstage \
   test_install_sh_never_starts_the_foreground_unit_at_install \
   test_install_sh_disables_the_foreground_unit_on_a_classic_install \
