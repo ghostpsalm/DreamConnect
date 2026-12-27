@@ -704,6 +704,35 @@ else
   systemctl disable dreamconnect-foreground.service 2>/dev/null || true
 fi
 
+# --- session supervisor (#115) -----------------------------------------------
+# Puts every live login in the picker (dreamconnect-sessiond: logind in, attach@
+# and register@ per uid out). Run only on a backstage install with a host
+# account, which is the one mode where it is safe:
+#
+#   * The supervisor learns the backstage uid from HOST_ACCOUNT in install.state,
+#     and write_install_state runs only when a host account is set. On plain
+#     backstage it would see the backstage uid's registry entry with no logind
+#     session behind it and release it, deregistering the session this install
+#     exists to provide (host_account() in dreamconnect_sessiond.py).
+#   * A classic install already serves the user's session with
+#     dreamconnect-daemon; the supervisor would start a second daemon on it.
+#
+# Started here, after install.state and after the backstage registration above,
+# so its first reconcile already knows which entry is not its own. Restarted,
+# not `enable --now`, so a re-run replaces the supervisor in memory. Never fatal:
+# the bridge and the backstage session are complete without it. Every other mode
+# stops and disables it, so a box moved off this mode stops reconciling at once
+# rather than deregistering its backstage session at the next pass.
+if [ "$BACKSTAGE" -eq 1 ] && [ -n "${DREAMCONNECT_HOST_ACCOUNT:-}" ]; then
+  echo ">> enabling the session supervisor (console logins appear in the picker)"
+  systemctl enable dreamconnect-sessiond.service \
+    || echo "!! could not enable dreamconnect-sessiond.service; console logins will not appear in the picker after a reboot"
+  systemctl restart dreamconnect-sessiond.service \
+    || echo "!! could not start dreamconnect-sessiond.service; console logins will not appear in the picker until it runs"
+else
+  systemctl disable --now dreamconnect-sessiond.service 2>/dev/null || true
+fi
+
 # --- ScreenConnect drop-in --------------------------------------------------
 # Backstage sessions are named "[Backstage]" in the operator's picker (and the
 # agent then hides every other display, so it is the only, first entry); a

@@ -10202,6 +10202,139 @@ test_install_sh_disables_the_foreground_unit_on_a_classic_install() {
     fail "call site: a classic install never disables dreamconnect-foreground.service, so a box moved off backstage keeps activating sessions at boot"
 }
 
+# --- the session supervisor, on a backstage install with a host account (#115) --
+# Only that combination may run it. A plain backstage install writes no
+# install.state, so the supervisor cannot learn the backstage uid and would
+# release that uid's registry entry, deregistering the very session the install
+# provides (host_account() in runtime/dreamconnect_sessiond.py). A classic install
+# already runs dreamconnect-daemon against the user's session, so the supervisor
+# would start a second daemon on it. Hence a guard naming BOTH conditions: a
+# backstage-only guard is the plausible wrong version, and guarded_by_backstage
+# would pass it.
+#
+# Prints "host" when some enclosing `if` is exactly the guard below and the line
+# is in its then-branch, "else" when the line is in that if's else-branch, and
+# "no" otherwise.
+#
+# The whole predicate is matched, whitespace aside, not the two names in it. The
+# first version of this helper only checked that the `if` line mentioned both,
+# and review showed it green for `... ] || [ -n ... ]`, which is backstage-only
+# in effect because a host account forces BACKSTAGE=1, and for `[ -z ... ]`,
+# which runs the supervisor on plain backstage alone: the one mode that would
+# deregister the backstage session. A guard that reads differently but means the
+# same will fail here; that is the cheaper error, and it names the line.
+HOST_BACKSTAGE_GUARD='if [ "$BACKSTAGE" -eq 1 ] && [ -n "${DREAMCONNECT_HOST_ACCOUNT:-}" ]; then'
+guarded_by_host_backstage() {  # file line -> host|else|no
+  awk -v target="$2" -v guard="$HOST_BACKSTAGE_GUARD" '
+    NR == target {
+      # The guard must be the only if enclosing the block: nested inside another,
+      # say a contradictory `if [ "$BACKSTAGE" -eq 0 ]`, the block is dead code
+      # and the supervisor never starts, which review showed passing here.
+      r = "no"
+      if (depth == 1 && hb[1]) r = el[1] ? "else" : "host"
+      print r; exit
+    }
+    /^[[:space:]]*if[[:space:]]/ {
+      depth++; el[depth] = 0
+      norm = $0; gsub(/[[:space:]]+/, " ", norm); sub(/^ /, "", norm); sub(/ $/, "", norm)
+      hb[depth] = (norm == guard)
+      next
+    }
+    /^[[:space:]]*(else|elif)([[:space:]]|$)/ { if (depth > 0) el[depth] = 1; next }
+    /^[[:space:]]*fi([[:space:]]|$)/ { if (depth > 0) depth--; next }
+  ' "$1"
+}
+
+# Lines outside uninstall() whose code (not a comment) matches an ERE, one per line.
+install_sh_code_lines_outside_uninstall() {  # install_sh regex -> line numbers
+  local range us ue
+  range="$(func_range "$1" uninstall)"
+  us="${range% *}"; ue="${range#* }"
+  [ -n "$range" ] || { us=0; ue=0; }
+  awk -v us="$us" -v ue="$ue" -v re="$2" \
+    '$0 ~ re && $0 !~ /^[[:space:]]*#/ && !(NR > us && NR < ue) { print NR }' "$1"
+}
+
+test_install_sh_enables_the_supervisor_only_for_a_host_account_backstage() {
+  local sh line enabled=0
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  for line in $(install_sh_code_lines_outside_uninstall "$sh" 'systemctl[[:space:]]+enable[[:space:]].*dreamconnect-sessiond'); do
+    enabled=$((enabled + 1))
+    assert_eq "$(guarded_by_host_backstage "$sh" "$line")" "host" \
+      "install.sh:$line enables dreamconnect-sessiond outside a guard naming both BACKSTAGE and DREAMCONNECT_HOST_ACCOUNT"
+  done
+  [ "$enabled" -gt 0 ] || \
+    fail "call site: install.sh never enables dreamconnect-sessiond.service, so a console login never reaches the picker on a host-account backstage box"
+}
+
+# `enable --now` does nothing to a running unit, so a re-run would keep the old
+# supervisor in memory, the same reason install.sh restarts the daemon.
+test_install_sh_restarts_the_supervisor_it_enables() {
+  local sh line found=0
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  for line in $(install_sh_code_lines_outside_uninstall "$sh" 'systemctl[[:space:]]+restart[[:space:]].*dreamconnect-sessiond'); do
+    [ "$(guarded_by_host_backstage "$sh" "$line")" = "host" ] && found=1
+    assert_contains "$(logical_statement_at "$sh" "$line")" "||" \
+      "install.sh:$line: a supervisor that fails to start must warn, not abort an otherwise complete install"
+  done
+  [ "$found" -eq 1 ] || \
+    fail "call site: install.sh never restarts dreamconnect-sessiond under the host-account backstage guard, so a re-run leaves the previous supervisor running"
+}
+
+test_install_sh_stops_the_supervisor_in_every_other_mode() {
+  local sh line found=0
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  for line in $(install_sh_code_lines_outside_uninstall "$sh" 'systemctl[[:space:]]+disable[[:space:]].*dreamconnect-sessiond'); do
+    [ "$(guarded_by_host_backstage "$sh" "$line")" = "else" ] || continue
+    # --now: a supervisor left running on a box moved to plain backstage would
+    # deregister the backstage session at its next reconcile, not next boot.
+    assert_contains "$(logical_statement_at "$sh" "$line")" "--now" \
+      "install.sh:$line disables dreamconnect-sessiond without stopping it"
+    assert_contains "$(logical_statement_at "$sh" "$line")" "|| true" \
+      "install.sh:$line: disabling a unit that was never enabled must not be fatal"
+    found=1
+  done
+  [ "$found" -eq 1 ] || \
+    fail "call site: no else-branch of the host-account backstage guard disables dreamconnect-sessiond, so a box moved off that mode keeps running it"
+}
+
+# The supervisor reads HOST_ACCOUNT from install.state the moment it starts, and
+# reconciles against the registry: started before the state is written, it would
+# not know the backstage uid; started before the backstage registration is
+# enabled, it would see no entry to leave alone and race register@ for it.
+test_install_sh_starts_the_supervisor_after_the_state_and_the_registration() {
+  local sh state reg en
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  state="$(first_code_line "$sh" '^[[:space:]]*write_install_state[[:space:]]')"
+  reg="$(first_code_line "$sh" 'systemctl[[:space:]]+enable[[:space:]].*dreamconnect-register@')"
+  en="$(install_sh_code_lines_outside_uninstall "$sh" 'systemctl[[:space:]]+(enable|restart)[[:space:]].*dreamconnect-sessiond' | head -1)"
+  [ -n "$state" ] && [ -n "$reg" ] && [ -n "$en" ] || \
+    { fail "call site: could not find write_install_state, the register enable and the supervisor start in install.sh # state=$state reg=$reg sessiond=$en"; return 0; }
+  [ "$en" -gt "$state" ] || fail "install.sh:$en starts the supervisor before install.state is written at :$state"
+  [ "$en" -gt "$reg" ] || fail "install.sh:$en starts the supervisor before the backstage registration is enabled at :$reg"
+}
+
+test_uninstall_stops_disables_and_removes_the_supervisor_unit() {
+  local sh range start end disabled removed
+  sh="$HERE/install.sh"
+  [ -f "$sh" ] || { fail "install.sh is present"; return 0; }
+  range="$(func_range "$sh" uninstall)"
+  [ -n "$range" ] || { fail "install.sh has no uninstall() to scope this to"; return 0; }
+  start="${range% *}"; end="${range#* }"
+  disabled="$(awk -v s="$start" -v e="$end" \
+    'NR > s && NR < e && $0 !~ /^[[:space:]]*#/ && /systemctl.*disable.*--now.*dreamconnect-sessiond/ { print NR; exit }' "$sh")"
+  [ -n "$disabled" ] || fail "uninstall: dreamconnect-sessiond.service is never stopped and disabled"
+  removed="$(awk -v s="$start" -v e="$end" \
+    'NR > s && NR < e && $0 !~ /^[[:space:]]*#/ && /dreamconnect-sessiond\.service/ && /rm/ { print NR; exit }' "$sh")"
+  [ -n "$removed" ] || fail "uninstall: /etc/systemd/system/dreamconnect-sessiond.service is never removed"
+  [ -z "$disabled" ] || [ -z "$removed" ] || [ "$disabled" -lt "$removed" ] || \
+    fail "uninstall: the unit file is removed at :$removed before the unit is disabled at :$disabled, leaving a dangling enablement"
+}
+
 test_uninstall_disables_and_removes_the_foreground_unit() {
   local sh range start end disabled removed
   sh="$HERE/install.sh"
@@ -11957,6 +12090,11 @@ for CURRENT in \
   test_install_sh_enables_the_foreground_unit_only_for_backstage \
   test_install_sh_never_starts_the_foreground_unit_at_install \
   test_install_sh_disables_the_foreground_unit_on_a_classic_install \
+  test_install_sh_enables_the_supervisor_only_for_a_host_account_backstage \
+  test_install_sh_restarts_the_supervisor_it_enables \
+  test_install_sh_stops_the_supervisor_in_every_other_mode \
+  test_install_sh_starts_the_supervisor_after_the_state_and_the_registration \
+  test_uninstall_stops_disables_and_removes_the_supervisor_unit \
   test_uninstall_disables_and_removes_the_foreground_unit \
   test_register_label_agrees_with_the_state_reader_on_a_duplicated_key \
   test_register_label_survives_a_crlf_state_file \
